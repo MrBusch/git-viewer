@@ -32,3 +32,18 @@ export function setHome(dir) {
 export function shortPath(p) {
   return home && (p === home || p.startsWith(home + '/')) ? '~' + p.slice(home.length) : p;
 }
+
+// The branch's pull request, if the GitHub CLI found one.
+export function prFor(prs, b) {
+  return (b && prs?.status === 'ok' && prs.byBranch[b.name]) || null;
+}
+
+// Whether the branch's work is in the default branch: the server's git check, or "pr-merged" when its
+// pull request was merged at exactly this commit (git can't always tell, e.g. after a squash merge that
+// resolved conflicts). Undefined when nothing says either way. The server repeats this before deleting.
+export function mergeState(b, pr) {
+  if (!b) return undefined;
+  if (b.merged === 'merged' || b.merged === 'squash-merged') return b.merged;
+  if (pr?.state === 'MERGED' && pr.headOid?.startsWith(b.hash)) return 'pr-merged';
+  return b.merged;
+}

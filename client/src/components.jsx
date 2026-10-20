@@ -45,7 +45,11 @@ function upstreamLabel(upstream, branch) {
   return i > 0 && upstream.slice(i + 1) === branch ? upstream.slice(0, i) : upstream;
 }
 
-const MERGED_LABEL = { merged: 'merged ✓', 'squash-merged': 'squash-merged ✓', 'not-merged': 'not merged' };
+const MERGED_LABEL = { merged: 'merged ✓', 'squash-merged': 'squash-merged ✓', 'pr-merged': 'PR merged ✓', 'not-merged': 'not merged' };
+const MERGED_TITLE = {
+  'squash-merged': 'Its combined change matches a commit on the default branch',
+  'pr-merged': 'Its pull request was merged at this commit',
+};
 
 export function UpstreamCell({ name, upstream, ahead, behind, gone, merged, remoteMatch, noCommits }) {
   if (upstream && gone) {
@@ -55,7 +59,7 @@ export function UpstreamCell({ name, upstream, ahead, behind, gone, merged, remo
           upstream gone
         </span>
         {merged && (
-          <span className={`small ${merged === 'not-merged' ? 'error-text' : 'merged-text'}`} title={merged === 'squash-merged' ? 'Its combined change matches a commit on the default branch' : undefined}>
+          <span className={`small ${merged === 'not-merged' ? 'error-text' : 'merged-text'}`} title={MERGED_TITLE[merged]}>
             {MERGED_LABEL[merged]}
           </span>
         )}
@@ -70,6 +74,11 @@ export function UpstreamCell({ name, upstream, ahead, behind, gone, merged, remo
         <span className={`small mono ${label === upstream ? 'unusual' : 'dim'}`} title={upstream}>
           {label === upstream ? `→ ${upstream}` : label}
         </span>
+        {MERGED_TITLE[merged] && (
+          <span className="small merged-text" title={MERGED_TITLE[merged]}>
+            {MERGED_LABEL[merged]}
+          </span>
+        )}
       </div>
     );
   }
@@ -91,7 +100,7 @@ export function UpstreamCell({ name, upstream, ahead, behind, gone, merged, remo
       {noCommits ? (
         <span className="small dim">no commits yet</span>
       ) : (
-        merged && merged !== 'not-merged' && <span className="small merged-text">{MERGED_LABEL[merged]}</span>
+        merged && merged !== 'not-merged' && <span className="small merged-text" title={MERGED_TITLE[merged]}>{MERGED_LABEL[merged]}</span>
       )}
     </div>
   );

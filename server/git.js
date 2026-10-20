@@ -13,9 +13,9 @@ const GIT_ENV = {
 
 // Arguments are passed as an array (no shell), so ref names can't inject commands.
 // Resolves with stdout, or with { stdout, stderr } when withStderr is set (push reports on stderr).
-function git(cwd, args, { timeout = 30000, withStderr = false } = {}) {
+function git(cwd, args, { timeout = 30000, withStderr = false, env } = {}) {
   return new Promise((resolve, reject) => {
-    execFile('git', args, { cwd, timeout, env: GIT_ENV, maxBuffer: 32 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile('git', args, { cwd, timeout, env: env ? { ...GIT_ENV, ...env } : GIT_ENV, maxBuffer: 32 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) {
         // Hooks and "nothing to commit" report on stdout, so keep both.
         const out = [stderr, stdout].map((x) => (x || '').trim()).filter(Boolean).join('\n');
@@ -214,6 +214,15 @@ function tracksDefaultBranch(b, base, remotes) {
   return remotes.some((r) => b.upstream === `${r}/${base.name}`);
 }
 
+const SQUASH_CHECK_ENV = {
+  GIT_AUTHOR_NAME: 'git-viewer',
+  GIT_AUTHOR_EMAIL: 'git-viewer@localhost',
+  GIT_AUTHOR_DATE: '1970-01-01T00:00:00Z',
+  GIT_COMMITTER_NAME: 'git-viewer',
+  GIT_COMMITTER_EMAIL: 'git-viewer@localhost',
+  GIT_COMMITTER_DATE: '1970-01-01T00:00:00Z',
+};
+
 // Has `branch` landed in `base`? "merged" (its commits are in base), "squash-merged" (a commit in
 // base has the same combined change, as GitHub's squash merge produces) or "not-merged".
 async function mergedState(repoPath, base, branch) {
@@ -227,8 +236,9 @@ async function mergedState(repoPath, base, branch) {
     const mergeBase = (await git(repoPath, ['merge-base', base, branch])).trim();
     const tree = (await git(repoPath, ['rev-parse', `${branch}^{tree}`])).trim();
     // A throwaway commit with the branch's net change; git cherry marks it "-" if base has an equivalent patch.
+    // Fixed identity and dates give the same object every time, so repeated checks don't pile up loose objects.
     const squash = (
-      await git(repoPath, ['-c', 'user.name=git-viewer', '-c', 'user.email=git-viewer@localhost', 'commit-tree', tree, '-p', mergeBase, '-m', 'squash check'])
+      await git(repoPath, ['commit-tree', tree, '-p', mergeBase, '-m', 'squash check'], { env: SQUASH_CHECK_ENV })
     ).trim();
     if ((await git(repoPath, ['cherry', base, squash])).trim().startsWith('-')) return 'squash-merged';
   } catch {
@@ -327,8 +337,11 @@ async function repoDetail(repo) {
     b.neverPushed = (!b.upstream || b.tracksDefault) && !b.remoteMatch;
     // A never-pushed branch with no commits of its own was usually just created, not finished.
     b.noCommits = b.neverPushed && b.base?.ahead === 0;
-    // Upstream deleted or never pushed: check whether the work landed, so it can be cleaned up safely.
-    if ((b.gone || b.neverPushed) && base && b.name !== base.name) b.merged = await mergedState(repo.path, base.remoteRef || base.ref, b.name);
+    // Check whether the work landed, so it can be cleaned up safely: always when the upstream is deleted
+    // or was never pushed, and for pushed branches with commits of their own (a squash merge leaves the
+    // remote branch in place). A pushed branch with no commits beyond base is trivially "merged", which
+    // says nothing; the client relies on its merged pull request instead.
+    if (base && b.name !== base.name && (b.gone || b.neverPushed || b.base?.ahead > 0)) b.merged = await mergedState(repo.path, base.remoteRef || base.ref, b.name);
   });
 
   // Which local branch (if any) tracks each remote branch.

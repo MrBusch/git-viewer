@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { api } from './api.js';
 import { Modal, StatusChips, Sync } from './components.jsx';
 import { ChangedFiles } from './details.jsx';
-import { basename, timeAgo } from './util.js';
+import { basename, mergeState, prFor, timeAgo } from './util.js';
 
 function DirtyWarning({ wt }) {
   if (!wt?.status?.dirty) return null;
@@ -352,6 +352,11 @@ const MERGE_NOTE = {
       Its changes were squash-merged into <span className="mono">{target}</span>. Safe to delete.
     </>
   ),
+  'pr-merged': (target, pr) => (
+    <>
+      Pull request #{pr.number} was merged with exactly this commit. Safe to delete.
+    </>
+  ),
   'not-merged': (target) => (
     <>
       Couldn't find this work in <span className="mono">{target}</span>. It may have been closed without merging, or changed while merging. Deleting
@@ -361,23 +366,45 @@ const MERGE_NOTE = {
 };
 
 // Remove a finished branch's worktree folder and/or the local branch.
-export function CleanupDialog({ repo, branch, onClose, run }) {
-  const wt = branch.worktree ? repo.worktrees.find((w) => w.path === branch.worktree) : null;
-  const [removeWorktree, setRemoveWorktree] = useState(!!wt);
+export function CleanupDialog({ repo, branch: opened, prs, onClose, run }) {
+  // The latest data for this branch (the row it was opened from may be older).
+  const branch = repo.localBranches.find((b) => b.name === opened.name) || opened;
+  const liveWt = branch.worktree ? repo.worktrees.find((w) => w.path === branch.worktree) : null;
+  const [removeWorktree, setRemoveWorktree] = useState(!!liveWt);
   const [deleteBranch, setDeleteBranch] = useState(true);
   const [confirmText, setConfirmText] = useState('');
+  // What the dialog showed when Delete was pressed. It stays on screen while git works, so the
+  // half-deleted folder can't flip the dialog into asking for the branch name.
+  const [frozen, setFrozen] = useState(null);
 
-  const wtHasChanges = !!wt?.status && (wt.status.dirty || wt.status.untracked > 0);
+  const live = (() => {
+    const pr = prFor(prs, branch);
+    const merged = mergeState(branch, pr) || 'not-merged';
+    const wtHasChanges = !!liveWt?.status && (liveWt.status.dirty || liveWt.status.untracked > 0);
+    const branchBlocked = !!liveWt && !removeWorktree; // can't delete a branch that stays checked out
+    const doDeleteBranch = deleteBranch && !branchBlocked;
+    // Why the branch name must be typed (and the server is told to force).
+    const reasons = [];
+    if (doDeleteBranch && merged === 'not-merged') reasons.push('the branch has commits that would be lost');
+    if (removeWorktree && wtHasChanges) reasons.push('the worktree has uncommitted or untracked files');
+    return { wt: liveWt, pr, merged, wtHasChanges, branchBlocked, doDeleteBranch, reasons };
+  })();
+  const { wt, pr, merged, wtHasChanges, branchBlocked, doDeleteBranch, reasons } = frozen || live;
+  const risky = reasons.length > 0;
   const target = repo.mergeTarget || repo.defaultBranch || 'the default branch';
-  const merged = branch.merged || 'not-merged';
-  const branchBlocked = wt && !removeWorktree; // can't delete a branch that stays checked out
-  const doDeleteBranch = deleteBranch && !branchBlocked;
-  const risky = (doDeleteBranch && merged === 'not-merged') || (removeWorktree && wtHasChanges);
-  const confirmed = !risky || confirmText === branch.name;
-  const canSubmit = (removeWorktree || doDeleteBranch) && confirmed;
+  const canSubmit = !frozen && (removeWorktree || doDeleteBranch) && (!risky || confirmText === branch.name);
 
-  const submit = () =>
-    run(() => api.cleanup(repo.name, { branch: branch.name, removeWorktree, deleteBranch: doDeleteBranch, force: risky }), onClose);
+  const submit = () => {
+    setFrozen(live);
+    run(
+      () =>
+        api.cleanup(repo.name, { branch: branch.name, removeWorktree, deleteBranch: doDeleteBranch, force: risky }).catch((e) => {
+          setFrozen(null);
+          throw e;
+        }),
+      onClose
+    );
+  };
 
   return (
     <Modal
@@ -391,6 +418,7 @@ export function CleanupDialog({ repo, branch, onClose, run }) {
               placeholder={`Type ${branch.name} to confirm`}
               value={confirmText}
               onChange={(e) => setConfirmText(e.target.value)}
+              disabled={!!frozen}
               autoFocus
             />
           )}
@@ -398,13 +426,17 @@ export function CleanupDialog({ repo, branch, onClose, run }) {
             Cancel
           </button>
           <button className="btn btn-danger" disabled={!canSubmit} onClick={submit}>
-            {removeWorktree && doDeleteBranch ? 'Delete worktree & branch' : removeWorktree ? 'Delete worktree' : 'Delete branch'}
+            {frozen ? 'Deleting…' : removeWorktree && doDeleteBranch ? 'Delete worktree & branch' : removeWorktree ? 'Delete worktree' : 'Delete branch'}
           </button>
         </>
       }
     >
       <p className={merged === 'not-merged' ? 'warn-box' : 'ok-box'}>
-        {branch.neverPushed ? (
+        {branch.gone ? (
+          <>
+            The remote branch <span className="mono">{branch.upstream}</span> was deleted. {MERGE_NOTE[merged](target, pr)}
+          </>
+        ) : branch.neverPushed ? (
           <>
             This branch was never pushed.{' '}
             {merged === 'not-merged' ? (
@@ -412,19 +444,20 @@ export function CleanupDialog({ repo, branch, onClose, run }) {
                 Its work isn't in <span className="mono">{target}</span>, and its commits exist only on this machine. Deleting the branch loses them.
               </>
             ) : (
-              MERGE_NOTE[merged](target)
+              MERGE_NOTE[merged](target, pr)
             )}
           </>
         ) : (
           <>
-            The remote branch <span className="mono">{branch.upstream}</span> was deleted. {MERGE_NOTE[merged](target)}
+            {MERGE_NOTE[merged](target, pr)} The remote branch <span className="mono">{branch.upstream || branch.remoteMatch?.name}</span> is still there;
+            this only deletes your local copy.
           </>
         )}
       </p>
 
       {wt && (
         <label className="check-row">
-          <input type="checkbox" checked={removeWorktree} onChange={(e) => setRemoveWorktree(e.target.checked)} />
+          <input type="checkbox" checked={removeWorktree} disabled={!!frozen} onChange={(e) => setRemoveWorktree(e.target.checked)} />
           <div>
             <div>
               Delete the worktree folder <span className="mono">{basename(wt.path)}</span>
@@ -443,7 +476,7 @@ export function CleanupDialog({ repo, branch, onClose, run }) {
       )}
 
       <label className={`check-row ${branchBlocked ? 'disabled' : ''}`}>
-        <input type="checkbox" checked={doDeleteBranch} disabled={branchBlocked} onChange={(e) => setDeleteBranch(e.target.checked)} />
+        <input type="checkbox" checked={doDeleteBranch} disabled={branchBlocked || !!frozen} onChange={(e) => setDeleteBranch(e.target.checked)} />
         <div>
           <div>
             Delete the local branch <span className="mono">{branch.name}</span>
@@ -454,6 +487,11 @@ export function CleanupDialog({ repo, branch, onClose, run }) {
         </div>
       </label>
 
+      {risky && (
+        <p className="dim small">
+          Type the branch name to confirm, because {reasons.join(' and ')}.
+        </p>
+      )}
     </Modal>
   );
 }

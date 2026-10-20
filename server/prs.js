@@ -27,7 +27,7 @@ function parseGitHubRemote(url) {
 }
 
 const PR_FIELDS = `
-  number title url state isDraft reviewDecision
+  number title url state isDraft reviewDecision headRefOid
   headRepositoryOwner { login }
   comments { totalCount }
   reviewThreads(first: 100) { nodes { isResolved } }
@@ -58,6 +58,7 @@ function summarizePr(n) {
     number: n.number,
     title: n.title,
     url: n.url,
+    headOid: n.headRefOid, // the branch tip the PR was merged (or closed) at
     state: n.isDraft && n.state === 'OPEN' ? 'DRAFT' : n.state, // OPEN | DRAFT | MERGED | CLOSED
     review: n.reviewDecision, // APPROVED | CHANGES_REQUESTED | REVIEW_REQUIRED | null
     comments: n.comments.totalCount,

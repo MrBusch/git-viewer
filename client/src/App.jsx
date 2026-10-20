@@ -5,7 +5,7 @@ import { ChangedFiles, CommitCell } from './details.jsx';
 import { PrCell } from './prs.jsx';
 import { AddRepoDialog, BaseSync, CheckoutRemoteDialog, CleanupDialog, OpenBranchDialog, OpenInMainDialog, SwitchBranchDialog } from './dialogs.jsx';
 import { ThemeSwitch } from './theme.jsx';
-import { basename, fullDate, setHome, shortPath, timeAgo } from './util.js';
+import { basename, fullDate, mergeState, prFor, setHome, shortPath, timeAgo } from './util.js';
 
 // ─── URL hash state: #/<repo>/<tab> ───────────────────────────────────────────
 
@@ -38,6 +38,7 @@ export default function App() {
   const [loadError, setLoadError] = useState(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(null);
+  const busyRef = useRef(false); // set synchronously, unlike busy
   const { toasts, toast, dismiss } = useToasts();
   const [dialog, setDialog] = useState(null);
   const selectedRef = useRef(selected);
@@ -45,18 +46,23 @@ export default function App() {
 
   const loadRepos = useCallback(() => api.repos().then((r) => (setHome(r.home), setRepos(r.repos), setRoots(r.roots))).catch((e) => toast('error', e.message)), [toast]);
 
+  // Only the newest load may update the page, and none that finishes mid-action: an older or half-way
+  // status (a worktree folder being deleted looks like deleted files) would make dialogs flip.
+  const detailSeq = useRef(0);
   const loadDetail = useCallback(
     async (name, { quiet } = {}) => {
       if (!name) return;
+      const seq = ++detailSeq.current;
+      const current = () => selectedRef.current === name && seq === detailSeq.current && !busyRef.current;
       if (!quiet) setLoading(true);
       try {
         const d = await api.repo(name);
-        if (selectedRef.current === name) {
+        if (current()) {
           setDetail(d);
           setLoadError(null);
         }
       } catch (e) {
-        if (selectedRef.current === name) setLoadError(e.message);
+        if (current()) setLoadError(e.message);
       } finally {
         if (!quiet) setLoading(false);
       }
@@ -93,7 +99,8 @@ export default function App() {
   // Refresh when coming back to the tab, and every 30s while it is visible.
   useEffect(() => {
     const refresh = () => {
-      if (document.visibilityState !== 'visible') return;
+      // Mid-action (e.g. while a worktree folder is being deleted) the status is half-way; run reloads after.
+      if (document.visibilityState !== 'visible' || busyRef.current) return;
       loadRepos();
       loadDetail(selectedRef.current, { quiet: true });
       loadPrs(selectedRef.current); // served from the server's one-minute cache
@@ -109,6 +116,7 @@ export default function App() {
   // Run a git action, then show the result and reload.
   const run = useCallback(
     async (action, after) => {
+      busyRef.current = true;
       setBusy(true);
       try {
         const r = await action();
@@ -126,6 +134,7 @@ export default function App() {
       } catch (e) {
         toast('error', e.message);
       } finally {
+        busyRef.current = false;
         setBusy(false);
         await Promise.all([loadDetail(selectedRef.current, { quiet: true }), loadRepos()]);
         loadPrs(selectedRef.current, { fresh: true }); // a push or fetch changes PR state
@@ -165,7 +174,9 @@ export default function App() {
         <AddRepoDialog defaultDir={roots[0] ? shortPath(roots[0]) : '~'} onClose={closeDialog} run={run} onAdded={(name) => navigate(name)} />
       )}
       {dialog && detail && dialog.type === 'open-in-main' && <OpenInMainDialog repo={detail} branch={dialog.branch} onClose={closeDialog} run={run} />}
-      {dialog && detail && dialog.type === 'cleanup' && <CleanupDialog repo={detail} branch={dialog.branch} onClose={closeDialog} run={run} />}
+      {dialog && detail && dialog.type === 'cleanup' && (
+        <CleanupDialog repo={detail} branch={dialog.branch} prs={prs?.repo === detail.name ? prs.data : null} onClose={closeDialog} run={run} />
+      )}
       {dialog && detail && dialog.type === 'switch' && <SwitchBranchDialog repo={detail} worktree={dialog.worktree} onClose={closeDialog} run={run} />}
       {dialog && detail && dialog.type === 'open-branch' && <OpenBranchDialog repo={detail} branch={dialog.branch} onClose={closeDialog} run={run} />}
       {dialog && detail && dialog.type === 'checkout-remote' && <CheckoutRemoteDialog repo={detail} remote={dialog.remote} onClose={closeDialog} run={run} />}
@@ -280,16 +291,20 @@ function RepoView({ repo, tab, setTab, run, busy, refresh, loading, openDialog, 
   );
 }
 
-// Clean up is offered for branches whose remote was deleted, and for never-pushed ones that
-// aren't a freshly started branch in a worktree.
-function canCleanUp(b) {
+// Still on the remote, but its work landed (GitHub keeps the branch unless auto-delete is on).
+const landedOnRemote = (b, pr) => !b.gone && !b.neverPushed && ['squash-merged', 'pr-merged'].includes(mergeState(b, pr));
+
+// Clean up is offered for branches whose remote was deleted, never-pushed ones that aren't a freshly
+// started branch in a worktree, and pushed ones whose work landed.
+function canCleanUp(b, pr) {
   if (!b) return false;
   if (b.gone) return true;
-  return b.neverPushed && !(b.noCommits && b.worktree);
+  if (b.neverPushed) return !(b.noCommits && b.worktree);
+  return landedOnRemote(b, pr);
 }
 
 // A never-pushed branch whose work isn't merged anywhere is probably in progress.
-const looksFinished = (b) => b?.neverPushed && !b.noCommits && b.merged !== 'not-merged';
+const looksFinished = (b, pr) => !!b && ((b.neverPushed && !b.noCommits && b.merged !== 'not-merged') || landedOnRemote(b, pr));
 
 // ─── Push ─────────────────────────────────────────────────────────────────────
 
@@ -416,6 +431,7 @@ function WorktreesTable({ repo, run, busy, openDialog, prs }) {
         <tbody>
           {repo.worktrees.map((wt) => {
             const b = wt.branch ? byName.get(wt.branch) : null;
+            const pr = prFor(prs, b);
             const canPull = b?.upstream && !b.gone && b.behind > 0 && b.ahead === 0;
             const hasChanges = !!wt.status && (wt.status.dirty || wt.status.untracked > 0);
             const open = hasChanges && expanded.has(wt.path);
@@ -437,7 +453,7 @@ function WorktreesTable({ repo, run, busy, openDialog, prs }) {
                 <td>
                   <StatusChips wt={wt} />
                 </td>
-                <td>{b ? <UpstreamCell {...b} /> : <span className="dim">—</span>}</td>
+                <td>{b ? <UpstreamCell {...b} merged={mergeState(b, pr)} /> : <span className="dim">—</span>}</td>
                 <td>{b ? b.name === repo.defaultBranch ? <span className="dim">—</span> : <BaseSync base={b.base} defaultBranch={repo.defaultBranch} /> : '—'}</td>
                 {prs?.status !== 'no-github' && (
                   <td onClick={(e) => e.stopPropagation()}>
@@ -454,12 +470,12 @@ function WorktreesTable({ repo, run, busy, openDialog, prs }) {
                       Pull ↓{b.behind}
                     </button>
                   )}
-                  {!wt.isMain && canCleanUp(b) && (
+                  {!wt.isMain && canCleanUp(b, pr) && (
                     <button className="btn btn-sm btn-danger-ghost" disabled={busy} onClick={() => openDialog({ type: 'cleanup', branch: b })} title="Delete this worktree and its branch">
                       Clean up…
                     </button>
                   )}
-                  {!wt.isMain && wt.branch && !b?.gone && !looksFinished(b) && (
+                  {!wt.isMain && wt.branch && !b?.gone && !looksFinished(b, pr) && (
                     <button className="btn btn-sm" disabled={busy} onClick={() => openDialog({ type: 'open-in-main', branch: wt.branch })} title="Check this branch out in the main repo">
                       Open in main…
                     </button>
@@ -511,6 +527,7 @@ function LocalBranchesTable({ repo, run, busy, openDialog, prs }) {
           <tbody>
             {branches.map((b) => {
               const canFF = b.upstream && !b.gone && b.behind > 0 && b.ahead === 0;
+              const pr = prFor(prs, b);
               return (
                 <tr key={b.name}>
                   <td className="nowrap">
@@ -520,7 +537,7 @@ function LocalBranchesTable({ repo, run, busy, openDialog, prs }) {
                     </div>
                   </td>
                   <td>
-                    <UpstreamCell {...b} />
+                    <UpstreamCell {...b} merged={mergeState(b, pr)} />
                   </td>
                   <td>{b.name === repo.defaultBranch ? <span className="chip chip-muted">default</span> : <BaseSync base={b.base} defaultBranch={repo.defaultBranch} />}</td>
                   {prs?.status !== 'no-github' && (
@@ -543,12 +560,12 @@ function LocalBranchesTable({ repo, run, busy, openDialog, prs }) {
                         Track
                       </button>
                     )}
-                    {canCleanUp(b) && b.name !== repo.defaultBranch && b.worktree !== repo.worktrees[0].path && (
+                    {canCleanUp(b, pr) && b.name !== repo.defaultBranch && b.worktree !== repo.worktrees[0].path && (
                       <button className="btn btn-sm btn-danger-ghost" disabled={busy} onClick={() => openDialog({ type: 'cleanup', branch: b })}>
                         Clean up…
                       </button>
                     )}
-                    {b.worktree && b.worktree !== repo.worktrees[0].path && !b.gone && !looksFinished(b) && (
+                    {b.worktree && b.worktree !== repo.worktrees[0].path && !b.gone && !looksFinished(b, pr) && (
                       <button className="btn btn-sm" disabled={busy} onClick={() => openDialog({ type: 'open-in-main', branch: b.name })}>
                         Open in main…
                       </button>

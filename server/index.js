@@ -484,6 +484,16 @@ app.post(
   })
 );
 
+// True when the branch's pull request was merged with exactly the commit the local branch points at.
+// This covers merges git can't detect locally, e.g. a squash merge that resolved conflicts.
+async function prMergedAtTip(repo, branch) {
+  const prs = await repoPullRequests(repo.path).catch(() => null);
+  const pr = prs?.status === 'ok' ? prs.byBranch[branch] : null;
+  if (pr?.state !== 'MERGED' || !pr.headOid) return false;
+  const tip = (await git(repo.path, ['rev-parse', `refs/heads/${branch}`])).trim();
+  return tip === pr.headOid;
+}
+
 // Delete a finished branch: remove its worktree folder and/or the local branch.
 // Unmerged work or uncommitted changes need force: true (the UI asks you to type the branch name).
 app.post(
@@ -511,7 +521,8 @@ app.post(
 
     // Re-check on the server; don't trust what the page last saw.
     const reasons = [];
-    const merged = base ? await mergedState(repo.path, base.remoteRef || base.ref, branch) : 'not-merged';
+    let merged = base ? await mergedState(repo.path, base.remoteRef || base.ref, branch) : 'not-merged';
+    if (merged === 'not-merged' && (await prMergedAtTip(repo, branch))) merged = 'pr-merged';
     if (deleteBranch && merged === 'not-merged') reasons.push(`${branch} has commits that aren't in ${base?.remoteRef || 'the default branch'}`);
     if (wt && removeWorktree) {
       const st = (await worktreeStatus(wt)).status;
